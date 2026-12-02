@@ -10,7 +10,7 @@ import os
 import json as _json
 from datetime import datetime
 from queue import Queue
-from threading import Thread
+from threading import Thread, local as _thread_local
 from typing import Optional
 from urllib.parse import unquote, urlparse
 
@@ -18,6 +18,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 import requests
+from frictionless import Detector
 
 from ..utils.schema import sanitize_column_name
 
@@ -28,6 +29,92 @@ DEFAULT_CHUNK_SIZE = 8 * 1024 * 1024
 # fsspec HTTP read tuning for parquet: batches are scanned sequentially, so a
 # readahead cache with a large block avoids one range request per small read.
 HTTP_BLOCK_SIZE = 32 * 1024 * 1024
+
+
+# Bytes sniffed from the start of a CSV to detect its encoding before decoding.
+ENCODING_DETECT_BYTES = 256 * 1024
+
+# Error handler name for the text reader: bytes that are invalid in the
+# detected encoding are read as Windows-1252 instead of aborting the load.
+# Excel on Windows saves CSV as cp1252 (e.g. 0xA3 "£", 0x96 "–"), and such
+# bytes can sit past the detection window or be mixed into an otherwise
+# UTF-8 file.
+_FALLBACK_ERROR_HANDLER = "aircan_cp1252_fallback"
+_FALLBACK_ENCODING = "cp1252"
+
+# Per-thread count of fallback repairs; the CSV producer runs in its own
+# thread, so this is effectively per-stream.
+_decode_stats = _thread_local()
+
+
+def _cp1252_fallback(exc: UnicodeError):
+    if not isinstance(exc, UnicodeDecodeError):
+        raise exc
+    bad = exc.object[exc.start:exc.end]
+    out = []
+    for b in bad:
+        try:
+            out.append(bytes([b]).decode(_FALLBACK_ENCODING))
+        except UnicodeDecodeError:
+            # The five bytes cp1252 leaves undefined (0x81 0x8D 0x8F 0x90 0x9D).
+            out.append(bytes([b]).decode("latin-1"))
+    _decode_stats.repairs = getattr(_decode_stats, "repairs", 0) + 1
+    return "".join(out), exc.end
+
+
+codecs.register_error(_FALLBACK_ERROR_HANDLER, _cp1252_fallback)
+
+
+class _PeekedStream:
+    """Byte stream that replays an already-read head before the source."""
+
+    def __init__(self, head: bytes, stream):
+        self._head = head
+        self._stream = stream
+
+    def read(self, size=-1):
+        if self._head:
+            if size is None or size < 0:
+                data, self._head = self._head, b""
+                return data + self._stream.read()
+            data, self._head = self._head[:size], self._head[size:]
+            return data
+        return self._stream.read(size)
+
+
+def detect_text_encoding(head: bytes) -> str:
+    """Detect a CSV's encoding from its first bytes (chardet via frictionless).
+
+    ``utf-8`` is reported as ``utf-8-sig`` so an optional BOM is stripped;
+    ``latin-1`` is upgraded to its superset ``cp1252`` (chardet often reports
+    ISO-8859-1 for Excel output, which would turn 0x96 into a control char).
+    """
+    encoding = Detector().detect_encoding(head)
+    if encoding == "utf-8":
+        return "utf-8-sig"
+    if encoding in ("iso8859-1", "latin-1", "latin1"):
+        return _FALLBACK_ENCODING
+    return encoding
+
+
+def open_text_stream(byte_stream, detect_bytes: int = ENCODING_DETECT_BYTES):
+    """Wrap ``byte_stream`` in a text reader using its detected encoding.
+
+    Returns ``(text_stream, encoding)``. Undecodable bytes are repaired via
+    :data:`_FALLBACK_ERROR_HANDLER`; see :func:`decode_repairs`.
+    """
+    head = byte_stream.read(detect_bytes)
+    encoding = detect_text_encoding(head)
+    _decode_stats.repairs = 0
+    reader = codecs.getreader(encoding)(
+        _PeekedStream(head, byte_stream), errors=_FALLBACK_ERROR_HANDLER
+    )
+    return reader, encoding
+
+
+def decode_repairs() -> int:
+    """Number of invalid byte sequences repaired on this thread since open."""
+    return getattr(_decode_stats, "repairs", 0)
 
 
 def _reformat_temporal(value: str, fr_type: str, src_format: str) -> str:
@@ -359,9 +446,11 @@ class HttpToGCSStreamer:
                 with self.session.get(self.http_url, stream=True, timeout=self.timeout) as resp:
                     resp.raise_for_status()
                     resp.raw.decode_content = True
-                    # utf-8-sig strips an optional BOM once at the start while
-                    # otherwise decoding exactly like UTF-8.
-                    text_in = codecs.getreader("utf-8-sig")(resp.raw)
+                    # Detect the source encoding (Excel exports are often
+                    # Windows-1252, not UTF-8) and decode with it; the CSV
+                    # writer below always emits UTF-8 for BigQuery.
+                    text_in, encoding = open_text_stream(resp.raw)
+                    logger.info("CSV source encoding detected: %s", encoding)
                     reader = csv.reader(text_in, delimiter=in_sep)
 
                     buf = io.StringIO()
@@ -425,6 +514,13 @@ class HttpToGCSStreamer:
                         queue.put(buf.getvalue().encode("utf-8"))
 
                     rows_written[0] = counter - self.start
+                    repairs = decode_repairs()
+                    if repairs:
+                        logger.warning(
+                            "CSV source %s: %d byte sequence(s) invalid in %s "
+                            "were read as %s",
+                            self.http_url, repairs, encoding, _FALLBACK_ENCODING,
+                        )
             except Exception as e:
                 exc_holder[0] = e
             finally:

@@ -360,6 +360,7 @@ def load_gcs_to_bq_table(
 
     if bq_source_format == bigquery.SourceFormat.CSV:
         job_config.skip_leading_rows = skip_leading_rows
+        job_config.allow_quoted_newlines = True
 
     if schema_fields is not None:
         job_config.schema = schema_fields

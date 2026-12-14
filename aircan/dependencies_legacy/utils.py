@@ -11,10 +11,11 @@ from urllib.parse import urljoin, urlparse
 from requests.adapters import HTTPAdapter, Retry
 
 from airflow.hooks.base import BaseHook
-from airflow.providers.sendgrid.utils import emailer
 from airflow.exceptions import AirflowFailException
 from airflow.models import Variable
 from sqlalchemy import create_engine
+
+from aircan.dependencies.utils.email import send_email
 
 DOWNLOAD_TIMEOUT = 30
 DOWNLOAD_RETRIES = 3
@@ -214,6 +215,7 @@ def email_dispatcher(context, api_key, site_url):
     notification_subject = context['params'].get('ckan_config', {}).get('aircan_notification_subject')
     notificaton_from = context['params'].get('ckan_config', {}).get('aircan_notificaton_from')   
     notification_to = context['params'].get('ckan_config', {}).get('aircan_notification_to')   
+    site_id = context['params'].get('ckan_config', {}).get('site_id', '')
     exception = context.get('exception')
 
     try:
@@ -245,16 +247,16 @@ def email_dispatcher(context, api_key, site_url):
                 datastore_manage_url = urljoin(site_url,'/dataset/{0}/resource_data/{1}' ).format(
                     resource_dict['package_id'], resource_dict['ckan_resource_id'])
                 if email_to:
-                    emailer.send_email(
-                        to = list(set(email_to)) , 
+                    send_email(
+                        to = list(set(email_to)),
                         subject = notification_subject,
                         html_content = _compose_error_email_body(
                             site_url,
                             datastore_manage_url,
                             exception
-                        ), 
+                        ),
                         from_email = notificaton_from,
-                        sandbox_mode = False
+                        conn_id = f"{site_id}_email",
                         )
                 else:
                     logging.info('No email to send.')

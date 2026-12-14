@@ -2,12 +2,18 @@
 
 import html as _html
 import json
+import logging
 import smtplib
 from datetime import datetime, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
 from airflow.sdk import BaseHook
+
+logger = logging.getLogger(__name__)
+
+# Used when a site has no "<site_id>_email" connection of its own.
+DEFAULT_EMAIL_CONN_ID = "smtp_default"
 
 
 def _meta_row(label: str, value: str, *, mono: bool = False) -> str:
@@ -303,9 +309,20 @@ def send_email(
 
     All connection details (host, port, login, password) are read from
     the Airflow connection identified by ``conn_id``, so each DAG can use
-    a different provider without touching global config.
+    a different provider without touching global config. If that
+    connection is not declared, ``DEFAULT_EMAIL_CONN_ID`` is used instead.
     """
-    conn = BaseHook.get_connection(conn_id)
+    try:
+        conn = BaseHook.get_connection(conn_id)
+    except Exception:
+        if conn_id == DEFAULT_EMAIL_CONN_ID:
+            raise
+        logger.warning(
+            "Email connection %r not found; falling back to %r.",
+            conn_id,
+            DEFAULT_EMAIL_CONN_ID,
+        )
+        conn = BaseHook.get_connection(DEFAULT_EMAIL_CONN_ID)
     recipients = [to] if isinstance(to, str) else to
 
     msg = MIMEMultipart("mixed")

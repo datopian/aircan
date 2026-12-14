@@ -218,7 +218,9 @@ def load_resource_via_api(resource_dict, ckan_api_key, ckan_site_url, chunk_size
     logging.info("Loading resource via API lib")
     try:
         # Push data untill records is empty 
-        have_primary_keys = resource_dict.get('datastore_primary_keys', False)
+        # CKAN stores the keys on the resource as `datastore_unique_keys`.
+        have_primary_keys = (resource_dict.get('datastore_unique_keys')
+                             or resource_dict.get('datastore_primary_keys', False))
         resource_tmp_file = resource_dict['resource_tmp_file']
         method = 'insert'
         if have_primary_keys:

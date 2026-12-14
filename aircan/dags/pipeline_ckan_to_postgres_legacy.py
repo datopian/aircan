@@ -59,6 +59,7 @@ default_params = {
     'ckan_config': {
         'api_key': 'api_key',
         'site_url': "URL",
+        'site_id': "local_dev",
         "ckan_datastore_postgres_url": "postgres://user:password@host:port/dbname",
         "aircan_notification_subject": "Aircan Notification",
         "aircan_notification_to": "editor",
@@ -123,7 +124,10 @@ def check_schema(**context):
     if create_new_datastore_table:
         return ['create_datastore_table', 'push_data_into_datastore']
     elif resource_dict['datastore_append_enabled']:
-        datastore_primary_keys = context['params'].get('resource', {}).get('datastore_primary_keys', [])
+        # CKAN stores the keys on the resource as `datastore_unique_keys`.
+        resource_params = context['params'].get('resource', {})
+        datastore_primary_keys = (resource_params.get('datastore_unique_keys')
+                                  or resource_params.get('datastore_primary_keys', []))
         if resource_dict["package_id"] not in DATASETS_SKIP_UNIQUE_KEY_CHECK.split(","):
             check_append_enabled(resource_dict['datastore_append_enabled'], datastore_primary_keys)
         return 'push_data_into_datastore'

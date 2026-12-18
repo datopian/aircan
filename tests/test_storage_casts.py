@@ -9,6 +9,7 @@ import pytest
 from aircan.dependencies.cloud.storage import (
     CELL_CASTS,
     HttpToGCSStreamer,
+    _to_bignumeric_range,
     _to_geojson_geometry,
     _to_json_array,
     _to_wkt_point,
@@ -96,6 +97,93 @@ def test_geojson_passthrough_and_empty() -> None:
     assert _to_geojson_geometry("POINT(1 2)") == "POINT(1 2)"
     assert _to_geojson_geometry("") == ""
     assert _to_geojson_geometry(None) is None
+
+
+BIGNUMERIC_MAX = "578960446186580977117854925043439539266.34992332820282019728792003956564819967"
+BIGNUMERIC_MIN = "-578960446186580977117854925043439539266.34992332820282019728792003956564819968"
+SMALLEST = "0.00000000000000000000000000000000000001"
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        # too large -> max / min
+        ("1e+40", BIGNUMERIC_MAX),
+        ("5.79e38", BIGNUMERIC_MAX),
+        ("1e+400", BIGNUMERIC_MAX),
+        ("inf", BIGNUMERIC_MAX),
+        ("1" + "0" * 39, BIGNUMERIC_MAX),
+        ("-1e+40", BIGNUMERIC_MIN),
+        ("-Infinity", BIGNUMERIC_MIN),
+        # non-zero but too small -> smallest non-zero value, never 0
+        ("1e-39", SMALLEST),
+        ("1.00E-40", SMALLEST),
+        ("4.9e-39", SMALLEST),
+        ("1e-400", SMALLEST),
+        ("-1.00E-40", "-" + SMALLEST),
+        ("-3e-40", "-" + SMALLEST),
+        # more than 38 decimals -> rounded half away from zero
+        ("3.83e-38", "0.00000000000000000000000000000000000004"),
+        ("5e-39", SMALLEST),
+        ("2.5e-38", "0.00000000000000000000000000000000000003"),
+        ("-3.83e-38", "-0.00000000000000000000000000000000000004"),
+        (
+            "0.123456789012345678901234567890123456789",
+            "0.12345678901234567890123456789012345679",
+        ),
+        # JSON sources hand over parsed numbers
+        (1e40, BIGNUMERIC_MAX),
+        (float("-inf"), BIGNUMERIC_MIN),
+        (1e-39, SMALLEST),
+        (10**39, BIGNUMERIC_MAX),
+    ],
+)
+def test_number_is_snapped_to_the_bignumeric_range(value, expected) -> None:
+    assert _to_bignumeric_range(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "12.5", "-7.25", "0", "0.0", "0e5", "1e+38", "5.78e38", "-5.78e38", "1e-38",
+        " 12.5 ", "123456789.123456789", "1" + "0" * 38,
+        # not numbers: left for BigQuery to reject, exactly as before
+        "abc", "", "  ", "nan", "1,000",
+        12.5, 0, 0.0, 7, 1e38, None, True, float("nan"),
+    ],
+)
+def test_number_that_fits_or_is_not_a_number_is_untouched(value) -> None:
+    out = _to_bignumeric_range(value)
+    assert out is value or (out != out and value != value)
+
+
+NUMBER_FIELDS = [{"name": "id", "type": "integer"}, {"name": "price", "type": "number"}]
+
+
+def test_csv_stream_snaps_number_columns_only() -> None:
+    body = "id,price\n1,12.5\n2,1e+40\n3,-1e-40\n4,\n1e+40,7\n"
+    rows = list(csv.reader(io.StringIO(_stream("csv", body, NUMBER_FIELDS))))
+
+    assert rows[1:] == [
+        ["1", "1", "12.5"],
+        ["2", "2", BIGNUMERIC_MAX],
+        ["3", "3", "-" + SMALLEST],
+        ["4", "4", ""],
+        ["5", "1e+40", "7"],  # integer column: not touched
+    ]
+
+
+def test_ndjson_stream_snaps_number_columns() -> None:
+    body = (
+        '{"id": 1, "price": 12.5}\n'
+        '{"id": 2, "price": 1e+400}\n'
+        '{"id": 3, "price": "1.00E-40"}\n'
+        '{"id": 4, "price": null}\n'
+        '{"id": 5, "price": ""}\n'
+    )
+    rows = [json.loads(line) for line in _stream("ndjson", body, NUMBER_FIELDS).splitlines()]
+
+    assert [r["price"] for r in rows] == [12.5, BIGNUMERIC_MAX, SMALLEST, None, ""]
 
 
 def _stream(fmt, body, fields):

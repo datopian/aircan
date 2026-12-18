@@ -7,8 +7,10 @@ import io
 import itertools
 import logging
 import os
+import re
 import json as _json
 from datetime import datetime
+from decimal import ROUND_HALF_UP, Context, Decimal, InvalidOperation
 from queue import Queue
 from threading import Thread, local as _thread_local
 from typing import Optional
@@ -239,10 +241,80 @@ def _to_geojson_geometry(value):
     return _json.dumps(value)
 
 
+# BIGNUMERIC, the column type of a `number` field: ±(2^255 / 10^38), with 38
+# digits after the decimal point.
+_BIGNUMERIC_MAX_TEXT = (
+    "578960446186580977117854925043439539266.34992332820282019728792003956564819967"
+)
+_BIGNUMERIC_MIN_TEXT = (
+    "-578960446186580977117854925043439539266.34992332820282019728792003956564819968"
+)
+_BIGNUMERIC_MAX = Decimal(_BIGNUMERIC_MAX_TEXT)
+_BIGNUMERIC_MIN = Decimal(_BIGNUMERIC_MIN_TEXT)
+_BIGNUMERIC_STEP = Decimal("1E-38")
+_BIGNUMERIC_STEP_TEXT = "0.00000000000000000000000000000000000001"
+_BIGNUMERIC_CONTEXT = Context(prec=200)
+# At most 37 digits/dots and no exponent: under 38 integer digits and under 38
+# decimals, so the value fits exactly. Nearly every cell takes this exit.
+_PLAIN_NUMBER = re.compile(r"[+-]?[0-9.]{1,37}")
+
+
+def _to_bignumeric_range(value):
+    """Snap a `number` cell to the nearest value BIGNUMERIC can hold.
+
+    One out-of-range value fails a whole BigQuery load job, so instead of
+    rejecting the file:
+
+    - past the range (``1e+40``, ``inf``) -> the type's max / min;
+    - non-zero but too small to keep (``1e-39``) -> ±1e-38, the smallest
+      non-zero value. Deliberately not decimal rounding: a non-zero input
+      is never stored as 0;
+    - more than 38 decimals (``3.83e-38``) -> rounded half away from zero.
+
+    A value that already fits is returned untouched, as is anything that is
+    not a number (``abc``, ``nan``, empty) — BigQuery rejects those as before.
+    Mirrors the datastore API's write cast, so API writes and ingestion store
+    the same value for the same input.
+    """
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or _PLAIN_NUMBER.fullmatch(text):
+            return value
+        try:
+            number = Decimal(text)
+        except InvalidOperation:
+            return value
+    elif isinstance(value, float):
+        number = Decimal(repr(value))
+    elif isinstance(value, int):
+        number = Decimal(value)
+    else:
+        return value
+    if number.is_nan():
+        return value
+    if number > _BIGNUMERIC_MAX:
+        return _BIGNUMERIC_MAX_TEXT
+    if number < _BIGNUMERIC_MIN:
+        return _BIGNUMERIC_MIN_TEXT
+    if number == 0:
+        return value
+    rounded = number.quantize(
+        _BIGNUMERIC_STEP, rounding=ROUND_HALF_UP, context=_BIGNUMERIC_CONTEXT
+    )
+    if rounded == number:
+        return value
+    if rounded == 0:
+        return _BIGNUMERIC_STEP_TEXT if number > 0 else "-" + _BIGNUMERIC_STEP_TEXT
+    return format(rounded, "f")
+
+
 # Per-cell value casts by frictionless type, applied while streaming so values
 # BigQuery can't parse as-is still load. Each takes a raw cell and returns the
 # text to write (CSV); JSON sources re-parse array output back into a list.
 CELL_CASTS = {
+    "number": _to_bignumeric_range,
     "array": _to_json_array,
     "geopoint": _to_wkt_point,
     "geojson": _to_geojson_geometry,
@@ -341,7 +413,7 @@ class HttpToGCSStreamer:
             out = {name: src.get(name) for name in self.field_order}
             for name, fr_type in self.cast_names.items():
                 value = CELL_CASTS[fr_type](out[name])
-                if value == "":
+                if value == "" and fr_type != "number":
                     value = None
                 elif fr_type == "array" and isinstance(value, str):
                     value = _json.loads(value)

@@ -10,13 +10,14 @@ import os
 import re
 import json as _json
 from datetime import datetime
-from decimal import ROUND_HALF_UP, Context, Decimal, InvalidOperation
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Context, Decimal, InvalidOperation
 from queue import Queue
 from threading import Thread, local as _thread_local
 from typing import Optional
 from urllib.parse import unquote, urlparse
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 import requests
@@ -259,6 +260,33 @@ _BIGNUMERIC_CONTEXT = Context(prec=200)
 _PLAIN_NUMBER = re.compile(r"[+-]?[0-9.]{1,37}")
 
 
+def _serialisable(value):
+    """A fitting value as it came in, except Decimal -> plain text."""
+    return format(value, "f") if isinstance(value, Decimal) else value
+
+
+def _beyond_decimal(text: str, value):
+    """Snap number text whose exponent is past what Decimal itself can parse
+    (``1e999999999999999999999``); anything else is returned unchanged."""
+    try:
+        approx = float(text)
+    except ValueError:
+        return value
+    if approx in (float("inf"), float("-inf")):
+        return _BIGNUMERIC_MAX_TEXT if approx > 0 else _BIGNUMERIC_MIN_TEXT
+    if approx == 0 and re.match(r"[+-]?[0.]*[1-9]", text):
+        return "-" + _BIGNUMERIC_STEP_TEXT if text.startswith("-") else _BIGNUMERIC_STEP_TEXT
+    return value
+
+
+def _json_default(value):
+    """ijson yields Decimal for non-integer JSON numbers; outside `number`
+    columns write them as the float NDJSON parsing would have produced."""
+    if isinstance(value, Decimal):
+        return float(value)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
 def _to_bignumeric_range(value):
     """Snap a `number` cell to the nearest value BIGNUMERIC can hold.
 
@@ -285,7 +313,11 @@ def _to_bignumeric_range(value):
         try:
             number = Decimal(text)
         except InvalidOperation:
-            return value
+            return _beyond_decimal(text, value)
+    elif isinstance(value, Decimal):
+        # ijson (JSON-array sources) yields Decimal, which json.dumps cannot
+        # write: every return below hands back text for it instead.
+        number = value
     elif isinstance(value, float):
         number = Decimal(repr(value))
     elif isinstance(value, int):
@@ -293,18 +325,18 @@ def _to_bignumeric_range(value):
     else:
         return value
     if number.is_nan():
-        return value
+        return _serialisable(value)
     if number > _BIGNUMERIC_MAX:
         return _BIGNUMERIC_MAX_TEXT
     if number < _BIGNUMERIC_MIN:
         return _BIGNUMERIC_MIN_TEXT
     if number == 0:
-        return value
+        return _serialisable(value)
     rounded = number.quantize(
         _BIGNUMERIC_STEP, rounding=ROUND_HALF_UP, context=_BIGNUMERIC_CONTEXT
     )
     if rounded == number:
-        return value
+        return _serialisable(value)
     if rounded == 0:
         return _BIGNUMERIC_STEP_TEXT if number > 0 else "-" + _BIGNUMERIC_STEP_TEXT
     return format(rounded, "f")
@@ -313,6 +345,99 @@ def _to_bignumeric_range(value):
 # Per-cell value casts by frictionless type, applied while streaming so values
 # BigQuery can't parse as-is still load. Each takes a raw cell and returns the
 # text to write (CSV); JSON sources re-parse array output back into a list.
+# Parquet: BigQuery loads a BIGNUMERIC column only from a parquet DECIMAL, so a
+# float column is rejected outright and is rewritten as decimal256. One parquet
+# decimal has 76 digits, one short of BIGNUMERIC's 39 + 38, so the scale follows
+# the file: 38 decimals unless it holds a value of 1e38 or more, then 37.
+_PARQUET_DIGITS = 76
+_PARQUET_WHOLE_LIMIT = 1e38
+_FLOAT_EXACT_MIN = 1e-20  # a float this big keeps all its digits in 37 decimals
+
+
+def _parquet_abs_below(pf, raw_name: str, bound: float) -> bool:
+    """True only when the footer statistics prove every value is inside ±bound."""
+    metadata = pf.metadata
+    if metadata.num_row_groups == 0:
+        return True
+    first = metadata.row_group(0)
+    index = next(
+        (i for i in range(first.num_columns)
+         if first.column(i).path_in_schema == raw_name),
+        None,
+    )
+    if index is None:
+        return False
+    for group in range(metadata.num_row_groups):
+        column = metadata.row_group(group).column(index)
+        stats = column.statistics
+        if stats is None:
+            return False
+        if not stats.has_min_max:
+            if stats.num_values == 0:
+                continue
+            return False
+        if not (-bound < stats.min and stats.max < bound):
+            return False
+    return True
+
+
+def _parquet_number_type(pf, raw_name: str, arrow_type):
+    """The decimal type a `number` column is rewritten to, or None to copy it
+    as it is (integers, and decimals BIGNUMERIC always holds)."""
+    if pa.types.is_floating(arrow_type):
+        fits = _parquet_abs_below(pf, raw_name, _PARQUET_WHOLE_LIMIT)
+        return pa.decimal256(_PARQUET_DIGITS, 38 if fits else 37)
+    if pa.types.is_decimal(arrow_type):
+        if arrow_type.scale > 38:
+            return pa.decimal256(_PARQUET_DIGITS, 38)
+        if arrow_type.precision - arrow_type.scale > 38:
+            return pa.decimal256(_PARQUET_DIGITS, arrow_type.scale)
+    return None
+
+
+def _toward_zero(number: Decimal, step: Decimal) -> Decimal:
+    return number.quantize(step, rounding=ROUND_DOWN, context=_BIGNUMERIC_CONTEXT)
+
+
+def _parquet_decimal(value, scale: int):
+    """One number (text or Decimal) snapped to the BIGNUMERIC range at `scale`
+    decimals. NaN has no decimal form and becomes NULL."""
+    if value is None:
+        return None
+    number = Decimal(_to_bignumeric_range(value))
+    if number.is_nan():
+        return None
+    step = Decimal(1).scaleb(-scale)
+    rounded = number.quantize(
+        step, rounding=ROUND_HALF_UP, context=_BIGNUMERIC_CONTEXT
+    )
+    if rounded == 0 and number != 0:
+        rounded = step.copy_sign(number)
+    widest = Decimal(10) ** (_PARQUET_DIGITS - scale) - step
+    high = min(_toward_zero(_BIGNUMERIC_MAX, step), widest)
+    low = max(_toward_zero(_BIGNUMERIC_MIN, step), -widest)
+    return min(max(rounded, low), high)
+
+
+def _parquet_number_column(column, target):
+    """Rewrite one batch of a `number` column as `target` (a decimal256)."""
+    if pa.types.is_floating(column.type):
+        size = pc.abs(column)
+        upper = _PARQUET_WHOLE_LIMIT if target.scale == 38 else 5e38
+        exact = pc.or_(
+            pc.equal(column, 0),
+            pc.and_(pc.greater_equal(size, _FLOAT_EXACT_MIN), pc.less(size, upper)),
+        )
+        # Always via text, so 0.1 arrives as 0.1 and not the float's binary tail.
+        if pc.all(exact).as_py() is not False:
+            return pc.cast(pc.cast(column, pa.string()), target)
+        column = pc.cast(column, pa.string())
+    return pa.array(
+        [_parquet_decimal(value, target.scale) for value in column.to_pylist()],
+        type=target,
+    )
+
+
 CELL_CASTS = {
     "number": _to_bignumeric_range,
     "array": _to_json_array,
@@ -437,6 +562,8 @@ class HttpToGCSStreamer:
         ) as f:
             pf = pq.ParquetFile(f)
             original_schema = pf.schema_arrow
+            # `number` columns BigQuery can't load as written -> decimal type.
+            number_types: dict = {}
             if self.field_order is not None:
                 # Name-based alignment: emit columns in schema order, renamed to
                 # their sanitized (BigQuery-safe) names so BigQuery maps them to
@@ -453,8 +580,17 @@ class HttpToGCSStreamer:
                     if name in src_by_sani
                 ]
                 keep_src = [raw for _, raw in pairs]
+                for sani, raw in pairs:
+                    if self.cast_names.get(sani) == "number":
+                        target = _parquet_number_type(
+                            pf, raw, original_schema.field(raw).type
+                        )
+                        if target is not None:
+                            number_types[raw] = target
                 data_fields = [
-                    pa.field(sani, original_schema.field(raw).type)
+                    pa.field(
+                        sani, number_types.get(raw, original_schema.field(raw).type)
+                    )
                     for sani, raw in pairs
                 ]
             else:
@@ -480,7 +616,12 @@ class HttpToGCSStreamer:
                         row_nums = pa.array(
                             range(counter, counter + num_rows), type=pa.int64()
                         )
-                        arrays = [row_nums] + [batch.column(n) for n in keep_src]
+                        arrays = [row_nums] + [
+                            _parquet_number_column(batch.column(n), number_types[n])
+                            if n in number_types
+                            else batch.column(n)
+                            for n in keep_src
+                        ]
                         if self.record_updated_at_column:
                             arrays.append(pa.repeat(ts_scalar, num_rows))
                         new_batch = pa.RecordBatch.from_arrays(
@@ -665,7 +806,9 @@ class HttpToGCSStreamer:
                     out = {self.row_number_column: counter, **obj}
                     if updated_col:
                         out[updated_col] = updated_iso
-                    gcs_out.write(_json.dumps(out).encode("utf-8") + b"\n")
+                    gcs_out.write(
+                        _json.dumps(out, default=_json_default).encode("utf-8") + b"\n"
+                    )
                     counter += 1
 
         logger.info(

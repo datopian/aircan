@@ -125,6 +125,14 @@ def bq_import_csv(table_id, gcs_path, table_schema, ckan_conf):
         raise AirflowCKANException('Data ingestion has failed.', str(e))
 
 
+# Type names BigQuery accepts as they are.
+BQ_TYPES = {
+    'STRING', 'BYTES', 'INTEGER', 'INT64', 'FLOAT', 'FLOAT64', 'NUMERIC',
+    'BIGNUMERIC', 'BOOLEAN', 'BOOL', 'TIMESTAMP', 'DATE', 'TIME', 'DATETIME',
+    'GEOGRAPHY', 'JSON', 'INTERVAL',
+}
+
+
 def bq_schema_from_table_schema(table_schema):
     mapping = {
         'string': 'STRING',
@@ -141,13 +149,21 @@ def bq_schema_from_table_schema(table_schema):
         'duration': 'DATETIME',
         'geopoint': 'GEOPOINT',
         'geojson': 'STRING',
-        'any': 'STRING'
+        'any': 'STRING',
+        # Postgres-style name, e.g. from ckan_to_frictionless_schema()'s fallback.
+        'text': 'STRING'
     }
 
     def _convert(field):
-        # Â TODO: support for e.g. required
-        return bigquery.SchemaField(field['name'],
-                                    mapping.get(field['type'], field['type']),
-                                    'NULLABLE'
-                                    )
+        # TODO: support for e.g. required
+        field_type = str(field.get('type') or 'string').lower()
+        bq_type = mapping.get(field_type)
+        if bq_type is None and field_type.upper() in BQ_TYPES:
+            bq_type = field_type.upper()
+        if bq_type is None:
+            logging.warning(
+                'Unknown type %r for field %r; loading it as STRING',
+                field.get('type'), field['name'])
+            bq_type = 'STRING'
+        return bigquery.SchemaField(field['name'], bq_type, 'NULLABLE')
     return [_convert(field) for field in table_schema]
